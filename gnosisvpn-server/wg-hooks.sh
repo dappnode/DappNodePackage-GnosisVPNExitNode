@@ -1,5 +1,6 @@
 #!/bin/bash
-# wg-quick PostUp/PreDown hook for wggvpn (`wg-hooks.sh up|down`).
+# wg-quick PostUp/PreDown hook for wggvpn (`wg-hooks.sh up|down`), and the
+# image's health check (`wg-hooks.sh check`, via gvpn-healthcheck.sh).
 #
 # Sets the exit node's forwarding policy in this container's network namespace,
 # where gnosis_vpn-server creates the WireGuard interface. VPN clients are
@@ -11,6 +12,14 @@
 # iptables.rules in the gvpn-exit-os appliance image, which a DAppNode package
 # can't reuse as-is because it never sees the host's network namespace (see
 # README).
+#
+# No rule names the uplink. The container is on dncore_network and on the
+# package's own network, and Docker names them eth0/eth1 in either order across
+# recreates; a network reconnect can rename one while the container runs. A rule
+# pinned to one name forwarded nothing once the default route left through the
+# other, because FORWARD's policy dropped every client packet. So clients may
+# leave through any interface but the tunnel itself, and isolation rests on
+# GVPN_PRIVATE, which drops every non-public destination before that ACCEPT.
 set -euo pipefail
 
 WG_IF="wggvpn"
@@ -23,17 +32,14 @@ BLOCKLIST_MAXELEM="${GVPN_BLOCKLIST_MAXELEM:-131072}"
 SHAPING_BIN="${GVPN_SHAPING_BIN:-/app/gvpn-peer-shaping.sh}"
 
 usage() {
-  echo "usage: ${0} up|down <client-cidr> <server-address> [uplink]" >&2
+  echo "usage: ${0} up|down|check <client-cidr> <server-address>" >&2
   exit 64
 }
 
-[[ $# -ge 3 ]] || usage
+[[ $# -eq 3 ]] || usage
 action="$1"
 client_cidr="$2"
 server_address="$3"
-# The container's DAppNode-managed interface; the host NATs it the rest of the
-# way out.
-uplink="${4:-eth0}"
 
 # Destinations a VPN client must never reach: RFC1918 (the LAN and Docker's
 # default network pool), CGNAT, link-local, loopback, "this network" and
@@ -55,7 +61,7 @@ PRIVATE_NETS=(
 PRIVATE_JUMP=(FORWARD -i "${WG_IF}" -j "${PRIVATE_CHAIN}")
 BLOCKLIST_DST_DROP=(FORWARD -i "${WG_IF}" -m set --match-set "${BLOCKLIST_SET}" dst -j DROP)
 BLOCKLIST_SRC_DROP=(FORWARD -o "${WG_IF}" -m set --match-set "${BLOCKLIST_SET}" src -j DROP)
-CLIENT_ACCEPT=(FORWARD -i "${WG_IF}" -o "${uplink}" -j ACCEPT)
+CLIENT_ACCEPT=(FORWARD -i "${WG_IF}" ! -o "${WG_IF}" -j ACCEPT)
 # shellcheck disable=SC2054  # the comma belongs to --ctstate, not the array
 RETURN_ACCEPT=(FORWARD -o "${WG_IF}" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT)
 # The GnosisVPN client pings the WireGuard server address (`connection.ping`,
@@ -63,30 +69,33 @@ RETURN_ACCEPT=(FORWARD -o "${WG_IF}" -m conntrack --ctstate RELATED,ESTABLISHED 
 # everything else from clients is dropped, the control API on port 8000 included.
 PING_ACCEPT=(INPUT -s "${client_cidr}" -d "${server_address}/32" -i "${WG_IF}" -p icmp -m icmp --icmp-type 8 -j ACCEPT)
 CLIENT_DROP=(INPUT -i "${WG_IF}" -j DROP)
-NAT_RULE=(POSTROUTING -s "${client_cidr}" -o "${uplink}" -j MASQUERADE)
+NAT_RULE=(POSTROUTING -s "${client_cidr}" ! -o "${WG_IF}" -j MASQUERADE)
 
-# The subnet this container is attached to, whatever DAppNode assigned, so
-# isolation doesn't rely on the static entry above. Read from the kernel's
-# route for the interface.
-own_network() {
-  local network
+# The interface the IPv4 default route leaves through, or nothing if there is
+# none. Only logged and checked: no rule depends on it. awk reads all input, so
+# ip never hits a closed pipe.
+default_route_dev() {
+  ip -4 route show default |
+    awk '!dev { for (i = 1; i < NF; i++) if ($i == "dev") dev = $(i + 1) } END { if (dev) print dev }'
+}
+
+# Every subnet this container is directly attached to, whatever DAppNode
+# assigned, so isolation doesn't rely on the static entries above. Read from
+# the kernel's routes for all interfaces: client traffic may leave through any
+# of them.
+attached_networks() {
   # awk reads all input, so ip never hits a closed pipe and pipefail only
   # reports a real ip failure.
-  if ! network="$(ip -4 route show dev "${uplink}" proto kernel scope link | awk 'NR == 1 { print $1 }')"; then
-    echo "wg-hooks: cannot read the routes of ${uplink}" >&2
+  if ! ip -4 route show proto kernel scope link | awk '{ print $1 }'; then
+    echo "wg-hooks: cannot read this container's routes" >&2
     return 1
   fi
-  if [[ -z "${network}" ]]; then
-    echo "wg-hooks: no IPv4 subnet on ${uplink}; only the static ranges are dropped" >&2
-    return 0
-  fi
-  printf '%s\n' "${network}"
 }
 
 private_nets() {
-  local own
-  own="$(own_network)" || return 1
-  printf '%s\n' "${PRIVATE_NETS[@]}" "${own}" | awk 'NF && !seen[$0]++'
+  local attached
+  attached="$(attached_networks)" || return 1
+  printf '%s\n' "${PRIVATE_NETS[@]}" "${attached}" | awk 'NF && !seen[$0]++'
 }
 
 up() {
@@ -99,6 +108,16 @@ up() {
   if ! ip link show dev "${WG_IF}" >/dev/null 2>&1; then
     echo "wg-hooks: ${WG_IF} does not exist; refusing to install forwarding rules" >&2
     exit 1
+  fi
+  # In the server log, so the path out shows without a shell in the container.
+  # No default route is not fatal: the rules name no interface, so they forward
+  # as soon as one appears. The health check reports it meanwhile.
+  local via
+  via="$(default_route_dev)" || via=""
+  if [[ -n "${via}" ]]; then
+    echo "wg-hooks: VPN clients leave through ${via}, the default route" >&2
+  else
+    echo "wg-hooks: no IPv4 default route yet; VPN clients reach nothing until there is one" >&2
   fi
 
   # Fail closed first: a client packet arriving mid-install is dropped.
@@ -153,10 +172,64 @@ down() {
   # leave the blocklist inactive until the next refresh.
 }
 
+# Read-only: whether everything `up` installs is in place and VPN clients can
+# reach the internet right now. Prints each problem and fails if there is one.
+# For the image's HEALTHCHECK, through gvpn-healthcheck.sh.
+check() {
+  local problems=() rules net nets via
+
+  ip link show dev "${WG_IF}" >/dev/null 2>&1 || problems+=("${WG_IF} does not exist")
+
+  rules="$(iptables -t filter -S FORWARD 2>&1)" || problems+=("cannot read FORWARD: ${rules}")
+  [[ "$(sed -n 1p <<<"${rules}")" == "-P FORWARD DROP" ]] ||
+    problems+=("FORWARD policy is not DROP")
+  [[ "$(sed -n 2p <<<"${rules}")" == "-A ${PRIVATE_JUMP[*]}" ]] ||
+    problems+=("the ${PRIVATE_CHAIN} jump is not the first FORWARD rule")
+
+  require_rule filter "the private-range jump" "${PRIVATE_JUMP[@]}"
+  require_rule filter "the blocklist drop to clients' destinations" "${BLOCKLIST_DST_DROP[@]}"
+  require_rule filter "the blocklist drop on the way back" "${BLOCKLIST_SRC_DROP[@]}"
+  require_rule filter "the client ACCEPT" "${CLIENT_ACCEPT[@]}"
+  require_rule filter "the return-traffic ACCEPT" "${RETURN_ACCEPT[@]}"
+  require_rule filter "the tunnel-check ping ACCEPT" "${PING_ACCEPT[@]}"
+  require_rule filter "the INPUT drop from clients" "${CLIENT_DROP[@]}"
+  require_rule nat "the client MASQUERADE" "${NAT_RULE[@]}"
+
+  # Read again, not taken from `up`: a network attached since then must be
+  # dropped too.
+  if nets="$(private_nets)"; then
+    while IFS= read -r net; do
+      require_rule filter "the drop of ${net}" "${PRIVATE_CHAIN}" -d "${net}" -j DROP
+    done <<<"${nets}"
+  else
+    problems+=("cannot read the attached subnets")
+  fi
+
+  via="$(default_route_dev)" || via=""
+  [[ -n "${via}" ]] || problems+=("no IPv4 default route")
+  [[ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)" == 1 ]] ||
+    problems+=("net.ipv4.ip_forward is not 1 on the DAppNode host")
+
+  if ((${#problems[@]})); then
+    printf '%s\n' "${problems[@]}"
+    return 1
+  fi
+  echo "VPN clients leave through ${via}, the default route"
+}
+
+# require_rule TABLE DESCRIPTION RULE...: adds to check's problems if RULE is not
+# in TABLE.
+require_rule() {
+  local table="$1" description="$2"
+  shift 2
+  iptables -t "${table}" -C "$@" >/dev/null 2>&1 || problems+=("missing ${description}")
+}
+
 main() {
   case "${action}" in
     up) up ;;
     down) down ;;
+    check) check ;;
     *) usage ;;
   esac
 }

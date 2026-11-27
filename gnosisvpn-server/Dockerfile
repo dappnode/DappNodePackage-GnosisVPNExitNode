@@ -9,10 +9,16 @@ WORKDIR /app
 # renders these and execs gnosis_vpn-server directly (not via the image's own wrapper.sh,
 # which would leave it as a child process instead of PID 1 - see entrypoint.sh for why that
 # matters for shutdown). PostUp/PreDown in wggvpn.conf run wg-hooks.sh, the forwarding
-# policy - see README's "Firewall" section. wg-hooks.sh runs gvpn-peer-shaping.sh, and
-# entrypoint.sh runs gvpn-blocklist-update.sh and gvpn-fixed-address.sh.
+# policy - see README's "Firewall" section. wg-hooks.sh runs gvpn-peer-shaping.sh,
+# entrypoint.sh runs gvpn-blocklist-update.sh and gvpn-fixed-address.sh, and the health check
+# runs gvpn-healthcheck.sh.
 COPY config.toml.tpl wggvpn.conf.tpl ./
-COPY entrypoint.sh wg-hooks.sh gvpn-blocklist-update.sh gvpn-peer-shaping.sh gvpn-fixed-address.sh ./
-RUN chmod +x ./entrypoint.sh ./wg-hooks.sh ./gvpn-blocklist-update.sh ./gvpn-peer-shaping.sh ./gvpn-fixed-address.sh
+COPY entrypoint.sh wg-hooks.sh gvpn-blocklist-update.sh gvpn-peer-shaping.sh gvpn-fixed-address.sh gvpn-healthcheck.sh ./
+RUN chmod +x ./entrypoint.sh ./wg-hooks.sh ./gvpn-blocklist-update.sh ./gvpn-peer-shaping.sh ./gvpn-fixed-address.sh ./gvpn-healthcheck.sh
+
+# Unhealthy while VPN clients can't be forwarded to the internet - see README's "Health
+# check". Three failures in a row, so the moment an interface sync replaces the rules doesn't
+# count.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 CMD ["/app/gvpn-healthcheck.sh"]
 
 ENTRYPOINT ["/app/entrypoint.sh"]

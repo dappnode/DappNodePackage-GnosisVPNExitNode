@@ -28,8 +28,9 @@ echo "ok: the image ships both scripts, wires them up, and the wizard exposes th
 
 if [ -n "${TRAFFIC_TEST_IMAGE:-}" ]; then
   # Tests the image's own /app, so nothing is mounted or installed. --entrypoint
-  # skips entrypoint.sh, which would start the server.
-  docker run --rm --privileged --entrypoint bash \
+  # skips entrypoint.sh, which would start the server, and --no-healthcheck the
+  # image's health check, which would only report the missing server.
+  docker run --rm --privileged --entrypoint bash --no-healthcheck \
     -v "${PWD}/test/traffic-check.sh:/traffic-check.sh:ro" \
     "${TRAFFIC_TEST_IMAGE}" \
     /traffic-check.sh

@@ -2,9 +2,10 @@
 # which installs the exit node's forwarding policy in this container's own
 # network namespace. A regular DAppNode package gets no network_mode: host, so
 # it never reaches the host's namespace (see docker-compose.yml).
-# VPN clients may only reach public destinations. MASQUERADE targets "eth0"
-# (this container's DAppNode-managed interface), and Docker's host-level NAT
-# carries the traffic the rest of the way out. There are no DOCKER-USER
+# VPN clients may only reach public destinations. Their traffic is masqueraded
+# out any interface but wggvpn, so no rule names the uplink (eth0/eth1 swap
+# across recreates and network reconnects), and Docker's host-level NAT carries
+# it the rest of the way out. There are no DOCKER-USER
 # exceptions for the same reason - see README's "Known limitations vs.
 # production" for why that's not a gap here.
 [Interface]

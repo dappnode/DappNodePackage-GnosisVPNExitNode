@@ -7,6 +7,7 @@
 set -euo pipefail
 
 HOOK=/app/wg-hooks.sh
+HEALTHCHECK=/app/gvpn-healthcheck.sh
 WG_IF=wggvpn
 CHAIN_PRIVATE=GVPN_PRIVATE
 # The hook also runs the per-peer shaping; that is test/traffic-check.sh's
@@ -19,14 +20,19 @@ CLIENT_ADDRESS=10.128.0.2
 # derives from it can't be confused with a static private range.
 UPLINK=eth1
 UPLINK_SUBNET=198.51.100.0/24
+# Where the uplink comes back after a simulated network reconnect.
+RECONNECTED_UPLINK=eth2
 # TEST-NET-3, routed out the uplink: public but never reachable, so a probe to
 # it can only prove that FORWARD accepted it.
 PUBLIC_PROBE=203.0.113.1
 CLIENT_NS=vpn-client
 CLIENT_IF=veth-client
+# The rules as `iptables -S` prints them. Neither names the uplink.
+CLIENT_ACCEPT_SPEC="-i ${WG_IF} ! -o ${WG_IF} -j ACCEPT"
+MASQUERADE_SPEC="-s ${CLIENT_CIDR} ! -o ${WG_IF} -j MASQUERADE"
 
 # Every destination the hook should drop, including the uplink subnet it
-# derives at runtime.
+# reads at runtime.
 DROPPED_NETS=(
   10.0.0.0/8
   172.16.0.0/12
@@ -48,9 +54,10 @@ fail() {
 }
 
 setup() {
-  # The uplink is the default route, like eth0 on the real exit node, so a
-  # private destination the hook missed would leave through it and match the
-  # client ACCEPT.
+  # The uplink is the default route, as dncore_network is on the real exit node,
+  # so a private destination the hook missed would leave through it and match
+  # the client ACCEPT. The container's own eth0 stays, as the package's other
+  # network does, so forwarding out eth1 proves the rules don't assume eth0.
   ip link add "${UPLINK}" type dummy
   ip addr add 198.51.100.10/24 dev "${UPLINK}"
   ip link set "${UPLINK}" up
@@ -82,8 +89,8 @@ setup() {
 # with the `-c PACKETS BYTES` counters stripped. Counters are zeroed before
 # every probe, so the count belongs to that probe.
 counter() {
-  local chain="$1" spec="$2"
-  iptables -t filter -S "${chain}" -v | awk -v want="${spec}" -v prefix="-A ${chain} " '
+  local chain="$1" spec="$2" table="${3:-filter}"
+  iptables -t "${table}" -S "${chain}" -v | awk -v want="${spec}" -v prefix="-A ${chain} " '
     {
       line = $0
       pkts = "missing"
@@ -160,13 +167,62 @@ zero_counters() {
   for chain in FORWARD INPUT "${CHAIN_PRIVATE}"; do
     iptables -t filter -Z "${chain}"
   done
+  iptables -t nat -Z POSTROUTING
+}
+
+# expect_masqueraded DESCRIPTION: the client MASQUERADE matched since the last
+# zero_counters. NAT sees only a connection's first packet, and every ping is
+# a new one.
+expect_masqueraded() {
+  local description="$1" pkts
+  pkts="$(counter POSTROUTING "${MASQUERADE_SPEC}" nat)"
+  if [ "${pkts}" = missing ]; then
+    fail "${description}: no rule '${MASQUERADE_SPEC}' in POSTROUTING"
+  elif [ "${pkts}" -lt 1 ]; then
+    fail "${description}: the MASQUERADE matched ${pkts} packets"
+  else
+    pass "${description}"
+  fi
+}
+
+# expect_check_passes / expect_check_fails PROBLEM DESCRIPTION: what
+# `wg-hooks.sh check`, the health check, says about the current state.
+expect_check_passes() {
+  local description="$1" out
+  if out="$("${HOOK}" check "${CLIENT_CIDR}" "${SERVER_ADDRESS}" 2>&1)"; then
+    pass "${description}"
+  else
+    fail "${description}: check failed with: ${out//$'\n'/; }"
+  fi
+}
+expect_check_fails() {
+  local problem="$1" description="$2" out
+  if out="$("${HOOK}" check "${CLIENT_CIDR}" "${SERVER_ADDRESS}" 2>&1)"; then
+    fail "${description}: check passed"
+  elif grep -qF -- "${problem}" <<<"${out}"; then
+    pass "${description}"
+  else
+    fail "${description}: check failed without '${problem}': ${out//$'\n'/; }"
+  fi
 }
 
 setup
 
 # --- the hook installs isolation, and installing it twice does not stack ------
-"${HOOK}" up "${CLIENT_CIDR}" "${SERVER_ADDRESS}" "${UPLINK}"
-"${HOOK}" up "${CLIENT_CIDR}" "${SERVER_ADDRESS}" "${UPLINK}"
+"${HOOK}" up "${CLIENT_CIDR}" "${SERVER_ADDRESS}"
+"${HOOK}" up "${CLIENT_CIDR}" "${SERVER_ADDRESS}"
+
+if iptables -t filter -S FORWARD | grep -qxF -- "-A FORWARD ${CLIENT_ACCEPT_SPEC}"; then
+  pass "the client ACCEPT lets clients out any interface but the tunnel"
+else
+  fail "no client ACCEPT '${CLIENT_ACCEPT_SPEC}'"
+fi
+if iptables-save | grep -E -- '-A (FORWARD|POSTROUTING) .*-o eth[0-9]'; then
+  fail "a forwarding rule names an uplink interface, which Docker can rename"
+else
+  pass "no forwarding rule names an uplink interface"
+fi
+expect_check_passes "the health check passes once the hook is up"
 
 forward_policy="$(iptables -t filter -S FORWARD | sed -n '1p')"
 if [ "${forward_policy}" = "-P FORWARD DROP" ]; then
@@ -176,7 +232,7 @@ else
 fi
 
 # hoprd opens new connections to the control API and WireGuard port from
-# dncore_network via eth0, so INPUT must stay ACCEPT or the exit node breaks.
+# dncore_network, so INPUT must stay ACCEPT or the exit node breaks.
 # Only the tunnel is filtered.
 input_policy="$(iptables -t filter -S INPUT | sed -n '1p')"
 if [ "${input_policy}" = "-P INPUT ACCEPT" ]; then
@@ -204,7 +260,7 @@ for net in "${DROPPED_NETS[@]}"; do
   fi
 done
 
-masquerade_count="$(iptables -t nat -S POSTROUTING | grep -cF -- "-s ${CLIENT_CIDR} -o ${UPLINK} -j MASQUERADE" || true)"
+masquerade_count="$(iptables -t nat -S POSTROUTING | grep -cF -- "${MASQUERADE_SPEC}" || true)"
 if [ "${masquerade_count}" -eq 1 ]; then
   pass "exactly one MASQUERADE rule for ${CLIENT_CIDR}"
 else
@@ -215,16 +271,17 @@ fi
 zero_counters
 probe_from_client 192.168.1.1
 expect_matched "${CHAIN_PRIVATE}" "-d 192.168.0.0/16" "client to a LAN address hits the private drop"
-expect_unmatched FORWARD "-i ${WG_IF} -o ${UPLINK} -j ACCEPT" "client to a LAN address is not forwarded"
+expect_unmatched FORWARD "${CLIENT_ACCEPT_SPEC}" "client to a LAN address is not forwarded"
 
 zero_counters
 probe_from_client 172.33.0.1
 expect_matched "${CHAIN_PRIVATE}" "-d 172.33.0.0/16" "client to the DAppNode host hits the private drop"
-expect_unmatched FORWARD "-i ${WG_IF} -o ${UPLINK} -j ACCEPT" "client to the DAppNode host is not forwarded"
+expect_unmatched FORWARD "${CLIENT_ACCEPT_SPEC}" "client to the DAppNode host is not forwarded"
 
 zero_counters
 probe_from_client 198.51.100.20
 expect_matched "${CHAIN_PRIVATE}" "-d ${UPLINK_SUBNET}" "client to another host on the exit's own network hits the private drop"
+expect_unmatched FORWARD "${CLIENT_ACCEPT_SPEC}" "client to another host on the exit's own network is not forwarded"
 
 zero_counters
 probe_from_client 10.99.0.1
@@ -233,8 +290,58 @@ expect_matched "${CHAIN_PRIVATE}" "-d 10.0.0.0/8" "client to an address in the t
 # --- a VPN client still reaches public destinations ---------------------------
 zero_counters
 probe_from_client "${PUBLIC_PROBE}"
-expect_matched FORWARD "-i ${WG_IF} -o ${UPLINK} -j ACCEPT" "client to a public address is forwarded"
+expect_matched FORWARD "${CLIENT_ACCEPT_SPEC}" "client to a public address is forwarded"
+expect_masqueraded "client to a public address is masqueraded"
 expect_no_private_drop "client to a public address is not dropped by the private ranges"
+
+# --- the health check notices what breaks forwarding --------------------------
+iptables -D FORWARD ${CLIENT_ACCEPT_SPEC}
+expect_check_fails "missing the client ACCEPT" "the health check fails without the client ACCEPT"
+iptables -A FORWARD ${CLIENT_ACCEPT_SPEC}
+iptables -t nat -D POSTROUTING ${MASQUERADE_SPEC}
+expect_check_fails "missing the client MASQUERADE" "the health check fails without the MASQUERADE"
+iptables -t nat -A POSTROUTING ${MASQUERADE_SPEC}
+ip route del default dev "${UPLINK}"
+expect_check_fails "no IPv4 default route" "the health check fails with no default route"
+ip route replace default dev "${UPLINK}"
+# A network attached after `up` whose subnet nothing drops yet.
+ip link add late0 type dummy
+ip addr add 192.0.2.10/24 dev late0
+ip link set late0 up
+expect_check_fails "missing the drop of 192.0.2.0/24" "the health check fails for a subnet attached after up"
+ip link del late0
+expect_check_passes "the health check passes again once all of that is restored"
+
+# gvpn-healthcheck.sh runs the check with the arguments from the rendered
+# wggvpn.conf, and logs a line to the container log only when the result changes.
+health_dir="$(mktemp -d)"
+printf 'PostUp = /app/wg-hooks.sh up %s %s\n' "${CLIENT_CIDR}" "${SERVER_ADDRESS}" >"${health_dir}/wggvpn.conf"
+run_healthcheck() {
+  GVPN_WG_CONF="${health_dir}/wggvpn.conf" GVPN_HEALTH_STATE="${health_dir}/state" \
+    GVPN_HEALTH_LOG="${health_dir}/log" "${HEALTHCHECK}" >/dev/null 2>&1
+}
+log_lines() { cat "${health_dir}/log" 2>/dev/null | wc -l | tr -d ' '; }
+if run_healthcheck && [ "$(log_lines)" -eq 0 ]; then
+  pass "the image's health check passes, and logs nothing while healthy"
+else
+  fail "the image's health check failed, or logged, with the hook up"
+fi
+ip route del default dev "${UPLINK}"
+run_healthcheck && fail "the image's health check passed with no default route" ||
+  pass "the image's health check fails with no default route"
+run_healthcheck || true
+if [ "$(log_lines)" -eq 1 ] && grep -qF "no IPv4 default route" "${health_dir}/log"; then
+  pass "the container log gets one line for the failure, not one per check"
+else
+  fail "expected one log line naming the missing default route, got: $(cat "${health_dir}/log" 2>/dev/null)"
+fi
+ip route replace default dev "${UPLINK}"
+if run_healthcheck && [ "$(log_lines)" -eq 2 ] && tail -n 1 "${health_dir}/log" | grep -qF "forwarded again"; then
+  pass "the image's health check recovers, and logs that it did"
+else
+  fail "the image's health check did not recover or log it: $(cat "${health_dir}/log" 2>/dev/null)"
+fi
+rm -rf "${health_dir}"
 
 # --- the client's tunnel-verification ping still reaches the exit -------------
 zero_counters
@@ -250,7 +357,7 @@ probe_from_client "${OTHER_ADDRESS}"
 expect_matched INPUT "-i ${WG_IF} -j DROP" "client to the exit's other addresses is dropped"
 
 # --- down removes everything the hook installed -------------------------------
-"${HOOK}" down "${CLIENT_CIDR}" "${SERVER_ADDRESS}" "${UPLINK}"
+"${HOOK}" down "${CLIENT_CIDR}" "${SERVER_ADDRESS}"
 
 if iptables -t filter -S "${CHAIN_PRIVATE}" >/dev/null 2>&1; then
   fail "${CHAIN_PRIVATE} still exists after down"
@@ -306,9 +413,9 @@ MOCK
 chmod +x "${mock_bin}/iptables"
 
 for step in "-j ACCEPT" "--ctstate" "--icmp-type"; do
-  "${HOOK}" down "${CLIENT_CIDR}" "${SERVER_ADDRESS}" "${UPLINK}"
+  "${HOOK}" down "${CLIENT_CIDR}" "${SERVER_ADDRESS}"
   if FAIL_ON="${step}" PATH="${mock_bin}:${PATH}" \
-    "${HOOK}" up "${CLIENT_CIDR}" "${SERVER_ADDRESS}" "${UPLINK}" 2>/dev/null; then
+    "${HOOK}" up "${CLIENT_CIDR}" "${SERVER_ADDRESS}" 2>/dev/null; then
     fail "the hook reported success although installing '${step}' failed"
   else
     pass "the hook fails when installing '${step}' fails"
@@ -319,11 +426,11 @@ for step in "-j ACCEPT" "--ctstate" "--icmp-type"; do
     fail "after failing '${step}' a VPN client is no longer isolated"
   fi
 done
-"${HOOK}" down "${CLIENT_CIDR}" "${SERVER_ADDRESS}" "${UPLINK}"
+"${HOOK}" down "${CLIENT_CIDR}" "${SERVER_ADDRESS}"
 
-# --- a hook that cannot read the uplink's subnet refuses to install ----------
-# Without the uplink subnet only the static ranges cover the exit's own
-# network, so an `ip` failure must stop the hook.
+# --- a hook that cannot read the attached subnets refuses to install --------
+# Without them only the static ranges cover the exit's own networks, so an `ip`
+# failure must stop the hook.
 real_ip="$(command -v ip)"
 cat >"${mock_bin}/ip" <<MOCK
 #!/bin/bash
@@ -336,18 +443,60 @@ MOCK
 chmod +x "${mock_bin}/ip"
 
 if PATH="${mock_bin}:${PATH}" \
-  "${HOOK}" up "${CLIENT_CIDR}" "${SERVER_ADDRESS}" "${UPLINK}" 2>/dev/null; then
-  fail "the hook reported success although reading the routes of ${UPLINK} failed"
+  "${HOOK}" up "${CLIENT_CIDR}" "${SERVER_ADDRESS}" 2>/dev/null; then
+  fail "the hook reported success although reading the routes failed"
 else
-  pass "the hook fails when reading the routes of ${UPLINK} fails"
+  pass "the hook fails when reading the routes fails"
 fi
 if closed_after_partial_install; then
-  pass "a hook that could not read the routes of ${UPLINK} still isolates VPN clients"
+  pass "a hook that could not read the routes still isolates VPN clients"
 else
-  fail "after failing to read the routes of ${UPLINK} a VPN client is no longer isolated"
+  fail "after failing to read the routes a VPN client is no longer isolated"
 fi
-"${HOOK}" down "${CLIENT_CIDR}" "${SERVER_ADDRESS}" "${UPLINK}"
+"${HOOK}" down "${CLIENT_CIDR}" "${SERVER_ADDRESS}"
 rm -rf "${mock_bin}"
+
+# --- with no default route the hook installs isolation anyway ---------------
+# The rules name no interface, so they forward as soon as a default route
+# appears; refusing would leave the exit node down after it did.
+ip route del default dev "${UPLINK}"
+if "${HOOK}" up "${CLIENT_CIDR}" "${SERVER_ADDRESS}" 2>/dev/null; then
+  pass "the hook installs with no default route"
+else
+  fail "the hook failed with no default route"
+fi
+expect_rule_count FORWARD "-i ${WG_IF}" 3 "with no default route the hook still installs all FORWARD rules"
+ip route replace default dev "${UPLINK}"
+zero_counters
+probe_from_client "${PUBLIC_PROBE}"
+expect_matched FORWARD "${CLIENT_ACCEPT_SPEC}" "client to a public address is forwarded once a default route appears, without re-running the hook"
+
+# --- a network reconnect renames the uplink while the hook is up -------------
+# What broke the LT exit node: Docker reattached dncore_network as another ethN,
+# so rules installed for the old name forwarded nothing. Here eth1 disappears
+# and the same subnet comes back as eth2 with the default route, and the hook
+# is not run again.
+ip link del "${UPLINK}"
+ip link add "${RECONNECTED_UPLINK}" type dummy
+ip addr add 198.51.100.11/24 dev "${RECONNECTED_UPLINK}"
+ip link set "${RECONNECTED_UPLINK}" up
+ip route replace default dev "${RECONNECTED_UPLINK}"
+
+zero_counters
+probe_from_client "${PUBLIC_PROBE}"
+expect_matched FORWARD "${CLIENT_ACCEPT_SPEC}" "after the reconnect a client to a public address is still forwarded"
+expect_masqueraded "after the reconnect a client to a public address is still masqueraded"
+
+zero_counters
+probe_from_client 198.51.100.20
+expect_matched "${CHAIN_PRIVATE}" "-d ${UPLINK_SUBNET}" "after the reconnect the exit's own network is still dropped"
+expect_unmatched FORWARD "${CLIENT_ACCEPT_SPEC}" "after the reconnect the exit's own network is not forwarded"
+
+zero_counters
+probe_from_client 172.33.0.1
+expect_matched "${CHAIN_PRIVATE}" "-d 172.33.0.0/16" "after the reconnect the DAppNode host is still dropped"
+expect_check_passes "after the reconnect the health check still passes"
+"${HOOK}" down "${CLIENT_CIDR}" "${SERVER_ADDRESS}"
 
 if [ "${failures}" -ne 0 ]; then
   echo "--- final ruleset ---" >&2

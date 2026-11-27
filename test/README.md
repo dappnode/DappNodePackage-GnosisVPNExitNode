@@ -78,15 +78,20 @@ just test-firewall-image   # or: FIREWALL_TEST_IMAGE=<image> test/firewall.sh
 ```
 
 Checks that a VPN client can't reach local resources, but can still reach public destinations
-and ping the tunnel-check address (see the README's "Firewall" section). Both commands:
+and ping the tunnel-check address (see the README's "Firewall" section), and that the health
+check notices when forwarding breaks (the README's "Health check"). Both commands:
 
 1. Grep `wggvpn.conf.tpl`, the `gnosisvpn-server` Dockerfile and `entrypoint.sh` for the
-   `wg-hooks.sh` wiring and the early FORWARD DROP.
+   `wg-hooks.sh` wiring, the health check and the early FORWARD DROP.
 2. Run `test/firewall-check.sh` in a throwaway privileged container. A veth pair named `wggvpn`
    stands in for WireGuard, a dummy `eth1` for the uplink, and a separate network namespace for
    the client, so the probes really go through the rules. Only Docker is needed.
 
-`test-firewall` uses `alpine` with the repo's `wg-hooks.sh` mounted in. `test-firewall-image`
+The suite also replaces `eth1` with an `eth2` on the same subnet while the hook is up, as a
+network reconnect does, and checks that clients are still forwarded and still isolated.
+
+`test-firewall` uses `alpine` with the repo's `wg-hooks.sh` and `gvpn-healthcheck.sh` mounted
+in. `test-firewall-image`
 uses the built `gnosisvpn-server` image with nothing mounted or installed, which proves the
 image ships the hook and its tools (`bash`, `iproute2`, `iptables`). Building that image needs
 access to GnosisVPN's registry: `gcloud auth configure-docker europe-west3-docker.pkg.dev`.

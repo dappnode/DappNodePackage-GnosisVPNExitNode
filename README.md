@@ -49,9 +49,14 @@ public destinations are reachable:
 - FORWARD policy is DROP. Client traffic goes through `GVPN_PRIVATE` first, which drops:
   - RFC1918, CGNAT, link-local, loopback, `0.0.0.0/8` and multicast/reserved
   - `dncore_network` (`172.33.0.0/16`), which is not in RFC1918
-  - the subnet this container is attached to
-- Only `wggvpn -> <uplink>` is accepted. Return traffic is `RELATED,ESTABLISHED` only, so the
-  exit node can't open connections to clients.
+  - every subnet this container is attached to, read when the hook runs
+- What's left is accepted out any interface but `wggvpn`, and masqueraded the same way. Only
+  public destinations are left by then, and they route out the default route. No rule names
+  the uplink: the container is on two networks, Docker names them `eth0`/`eth1` in either order
+  across recreates, and a network reconnect can rename one while the container runs. Rules
+  pinned to `eth0` once forwarded nothing while the default route was on `eth1`.
+- Return traffic is `RELATED,ESTABLISHED` only, so the exit node can't open connections to
+  clients.
 - INPUT from `wggvpn` accepts only the ICMP echo that the GnosisVPN client sends to check the
   tunnel (`connection.ping`, default `10.128.0.1`). The control API on port 8000 and all other
   local services are not reachable from the tunnel.
@@ -74,8 +79,37 @@ Not covered:
     such a host unless the host firewall restricts those services by source.
   - On a router in front of the host: whatever the router hairpins back, e.g. its admin UI if
     it listens on WAN, and every forwarded port. Assume NAT loopback is on.
+- A network attached after the hook ran, on a subnet outside the ranges above. It isn't dropped
+  until the next restart. DAppNode's own networks are inside those ranges, and the health check
+  reports such a subnet (see "Health check").
+
 `just test-firewall` and `just test-firewall-image` check these rules (see
 [`test/README.md`](test/README.md)).
+
+## Health check
+
+`gnosisvpn-server` reports itself unhealthy while VPN clients can't be forwarded to the
+internet. Otherwise an exit node that stopped forwarding looks fine: sessions open and the
+client's tunnel ping answers, but nothing else gets through. The client then can't pay over the
+tunnel either, so the exit closes each session after a few minutes, which looks like a payment
+problem.
+
+[`gvpn-healthcheck.sh`](gnosisvpn-server/gvpn-healthcheck.sh) runs `wg-hooks.sh check` every
+30 s, with the arguments from the rendered `wggvpn.conf`. It fails when:
+
+- `wggvpn` is missing, or a rule `wg-hooks.sh up` installs is missing or out of order,
+- an attached subnet isn't dropped (a network attached since the hook ran),
+- there is no IPv4 default route,
+- `net.ipv4.ip_forward` isn't `1`.
+
+It doesn't probe an outside host, so an outage elsewhere can't mark every exit node unhealthy.
+After three failures in a row the container is `unhealthy` in `docker ps`. Docker doesn't
+restart it. Each change of state is also logged as a `gvpn-health:` line in the container log,
+because Docker keeps a check's output only in `docker inspect`:
+
+```sh
+docker inspect --format '{{json .State.Health}}' DAppNodePackage-gnosisvpn-server.gnosisvpn-exit-node.public.dappnode.eth
+```
 
 ## Blocklist
 

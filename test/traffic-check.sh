@@ -187,7 +187,7 @@ expect_class_packets() {
 setup
 
 # --- the hook installs the blocklist drops and the shaping -------------------
-"${HOOK}" up "${CLIENT_CIDR}" "${SERVER_ADDRESS}" "${UPLINK}"
+"${HOOK}" up "${CLIENT_CIDR}" "${SERVER_ADDRESS}"
 
 if ipset list "${BLOCKLIST_SET}" >/dev/null 2>&1; then
   pass "the hook creates ${BLOCKLIST_SET}, so its DROP rules resolve"
@@ -201,7 +201,7 @@ expect_entries 0 "an empty blocklist blocks nothing"
 # `|| true` throughout: a missing rule must report as a failed check rather
 # than abort the run, so a regression shows all of its symptoms at once.
 blocked_rule="$(iptables -t filter -S FORWARD | grep -nF -- "-m set --match-set ${BLOCKLIST_SET} dst -j DROP" | cut -d: -f1 || true)"
-accepted_rule="$(iptables -t filter -S FORWARD | grep -nF -- "-i ${WG_IF} -o ${UPLINK} -j ACCEPT" | cut -d: -f1 || true)"
+accepted_rule="$(iptables -t filter -S FORWARD | grep -nF -- "-i ${WG_IF} ! -o ${WG_IF} -j ACCEPT" | cut -d: -f1 || true)"
 if [ -n "${blocked_rule}" ] && [ -n "${accepted_rule}" ] && [ "${blocked_rule}" -lt "${accepted_rule}" ]; then
   pass "the client -> blocklisted destination drop precedes the client ACCEPT"
 else
@@ -242,7 +242,7 @@ else
   pass "the client cannot reach a blocklisted destination"
 fi
 expect_matched FORWARD "-m set --match-set ${BLOCKLIST_SET} dst -j DROP" "the blocklist drop matched it"
-expect_unmatched FORWARD "-i ${WG_IF} -o ${UPLINK} -j ACCEPT" "the blocklisted packet was not forwarded"
+expect_unmatched FORWARD "-i ${WG_IF} ! -o ${WG_IF} -j ACCEPT" "the blocklisted packet was not forwarded"
 
 # --- a feed that is too short is rejected, the previous set stays -------------
 GVPN_BLOCKLIST_FEEDS="file://${SHORT_FEED}" "${BLOCKLIST}" --refresh >/dev/null 2>&1 || true
@@ -329,7 +329,7 @@ expect_class_packets "${WG_IF}" 1:2 "download traffic to peer .2 is shaped"
 expect_class_packets "${IFB_IF}" 1:2 "upload traffic from peer .2 is shaped"
 
 # --- down removes the drops and the shaping, and keeps the set --------------
-"${HOOK}" down "${CLIENT_CIDR}" "${SERVER_ADDRESS}" "${UPLINK}"
+"${HOOK}" down "${CLIENT_CIDR}" "${SERVER_ADDRESS}"
 
 if iptables -t filter -S FORWARD | grep -qF -- "-m set --match-set ${BLOCKLIST_SET}"; then
   fail "FORWARD still references ${BLOCKLIST_SET} after down"
