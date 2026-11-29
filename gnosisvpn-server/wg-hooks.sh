@@ -20,9 +20,18 @@
 # other, because FORWARD's policy dropped every client packet. So clients may
 # leave through any interface but the tunnel itself, and isolation rests on
 # GVPN_PRIVATE, which drops every non-public destination before that ACCEPT.
+#
+# It also keeps WireGuard's own packets to node coming from the fixed address
+# node sends to (see WG_SOURCE_RULE).
 set -euo pipefail
 
 WG_IF="wggvpn"
+# WireGuard's ListenPort in wggvpn.conf.tpl.
+WG_PORT=51820
+# The address node sends WireGuard traffic to. Must match ADDRESS in
+# gvpn-fixed-address.sh, which adds it to the dncore_network interface next to
+# the address Docker assigned.
+FIXED_ADDRESS=172.33.255.254
 PRIVATE_CHAIN="GVPN_PRIVATE"
 # Filled by gvpn-blocklist-update.sh, which entrypoint.sh starts; this hook only
 # drops traffic against it, and leaves the set in the kernel on `down` so the
@@ -70,6 +79,19 @@ RETURN_ACCEPT=(FORWARD -o "${WG_IF}" -m conntrack --ctstate RELATED,ESTABLISHED 
 PING_ACCEPT=(INPUT -s "${client_cidr}" -d "${server_address}/32" -i "${WG_IF}" -p icmp -m icmp --icmp-type 8 -j ACCEPT)
 CLIENT_DROP=(INPUT -i "${WG_IF}" -j DROP)
 NAT_RULE=(POSTROUTING -s "${client_cidr}" ! -o "${WG_IF}" -j MASQUERADE)
+# WireGuard answers node from the address node wrote to, FIXED_ADDRESS, until a
+# handshake goes unanswered. Then it forgets that address, and the kernel picks
+# the interface's own Docker address instead. hoprd only accepts packets from
+# FIXED_ADDRESS:WG_PORT on a session's bridge and closes the bridge for good on
+# anything else ("data from foreign client not allowed"), so a short stall left
+# the session dead. This rewrites the source of WireGuard's own packets (a
+# local source, UDP from WG_PORT) to FIXED_ADDRESS:WG_PORT. Forwarded client
+# traffic has no local source, so it is not touched. The port is fixed: a
+# packet that would collide with a flow node already has open is dropped rather
+# than sent from another port, which hoprd would reject just the same, and the
+# client's next handshake through node restores the right address.
+WG_SOURCE_RULE=(POSTROUTING -p udp --sport "${WG_PORT}" -m addrtype --src-type LOCAL
+  ! -s "${FIXED_ADDRESS}/32" -j SNAT --to-source "${FIXED_ADDRESS}:${WG_PORT}")
 
 # The interface the IPv4 default route leaves through, or nothing if there is
 # none. Only logged and checked: no rule depends on it. awk reads all input, so
@@ -152,9 +174,16 @@ up() {
   fi
 
   iptables -t nat -A "${NAT_RULE[@]}"
+
+  # Not fatal: without it sessions are fragile, not open or blocked, and the
+  # health check reports it.
+  if ! iptables -t nat -A "${WG_SOURCE_RULE[@]}"; then
+    echo "wg-hooks: cannot pin WireGuard's source to ${FIXED_ADDRESS}; a session that stalls may not recover" >&2
+  fi
 }
 
 down() {
+  iptables -t nat -D "${WG_SOURCE_RULE[@]}" 2>/dev/null || true
   iptables -t nat -D "${NAT_RULE[@]}" 2>/dev/null || true
   "${SHAPING_BIN}" down 2>/dev/null || true
   iptables -D "${PING_ACCEPT[@]}" 2>/dev/null || true
@@ -194,6 +223,7 @@ check() {
   require_rule filter "the tunnel-check ping ACCEPT" "${PING_ACCEPT[@]}"
   require_rule filter "the INPUT drop from clients" "${CLIENT_DROP[@]}"
   require_rule nat "the client MASQUERADE" "${NAT_RULE[@]}"
+  require_rule nat "the WireGuard source-address SNAT" "${WG_SOURCE_RULE[@]}"
 
   # Read again, not taken from `up`: a network attached since then must be
   # dropped too.

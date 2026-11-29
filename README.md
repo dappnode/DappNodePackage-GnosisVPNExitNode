@@ -29,6 +29,15 @@ only allows its own networks. So
 - announces it, so `node` stops using a previous container's MAC,
 - claims it again within 30s if a network reconnect drops it.
 
+`node` only accepts WireGuard's packets from `172.33.255.254:51820`. WireGuard answers from
+the address `node` wrote to, but after an unanswered handshake it forgets that address, and the
+kernel sends from the container's Docker address instead. hoprd then closed that session's link
+to WireGuard (`data from foreign client not allowed`), so a short stall left the session dead
+until the client built a new one. [`wg-hooks.sh`](gnosisvpn-server/wg-hooks.sh) rewrites the
+source of WireGuard's own packets to `172.33.255.254:51820`. A packet that would collide with a
+flow `node` already has open is dropped instead; the client's next handshake restores the
+address. Forwarded client traffic is not touched.
+
 Limits: Docker doesn't know about the address, but it hands out the lowest free one first, so
 it only reaches `172.33.255.254` on a nearly full network. If DAppNode retires
 `dncore_network`, the address must move to `dnprivate_network` (`10.20.0.0/24`).

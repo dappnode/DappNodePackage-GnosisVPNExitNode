@@ -21,6 +21,13 @@ echo "ok: the image ships gvpn-healthcheck.sh and runs it as its health check"
 # DROP before the server starts.
 grep -q '^iptables -P FORWARD DROP$' gnosisvpn-server/entrypoint.sh
 echo "ok: entrypoint.sh closes FORWARD before the server brings wggvpn up"
+# The hook pins WireGuard's source to the address node sends to, so both have
+# to match what WireGuard listens on and what the server claims.
+wg_port="$(sed -n 's/^ListenPort = //p' gnosisvpn-server/wggvpn.conf.tpl)"
+grep -qx "WG_PORT=${wg_port}" gnosisvpn-server/wg-hooks.sh
+fixed_address="$(sed -n 's/^ADDRESS=//p' gnosisvpn-server/gvpn-fixed-address.sh)"
+grep -qx "FIXED_ADDRESS=${fixed_address}" gnosisvpn-server/wg-hooks.sh
+echo "ok: wg-hooks.sh uses WireGuard's ListenPort ${wg_port} and the fixed address ${fixed_address}"
 
 if [ -n "${FIREWALL_TEST_IMAGE:-}" ]; then
   # Tests the image's own /app/wg-hooks.sh, bash, iproute2 and iptables, so

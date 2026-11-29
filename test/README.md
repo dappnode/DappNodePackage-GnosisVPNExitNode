@@ -82,7 +82,8 @@ and ping the tunnel-check address (see the README's "Firewall" section), and tha
 check notices when forwarding breaks (the README's "Health check"). Both commands:
 
 1. Grep `wggvpn.conf.tpl`, the `gnosisvpn-server` Dockerfile and `entrypoint.sh` for the
-   `wg-hooks.sh` wiring, the health check and the early FORWARD DROP.
+   `wg-hooks.sh` wiring, the health check and the early FORWARD DROP, and check that
+   `wg-hooks.sh` uses WireGuard's `ListenPort` and the fixed address.
 2. Run `test/firewall-check.sh` in a throwaway privileged container. A veth pair named `wggvpn`
    stands in for WireGuard, a dummy `eth1` for the uplink, and a separate network namespace for
    the client, so the probes really go through the rules. Only Docker is needed.
@@ -90,10 +91,17 @@ check notices when forwarding breaks (the README's "Health check"). Both command
 The suite also replaces `eth1` with an `eth2` on the same subnet while the hook is up, as a
 network reconnect does, and checks that clients are still forwarded and still isolated.
 
+For WireGuard's source address (the README's "Fixed address"), a namespace standing in for
+`node` sits behind a veth that carries both a Docker-style address and `172.33.255.254`. `nc`
+bound to port 51820 sends the way WireGuard does once it has forgotten the address. The suite
+checks that `node` gets the packet only from `172.33.255.254:51820`, that a packet colliding
+with a flow `node` has open is dropped, and that a client's own UDP from port 51820 is still
+forwarded and never given the fixed address.
+
 `test-firewall` uses `alpine` with the repo's `wg-hooks.sh` and `gvpn-healthcheck.sh` mounted
 in. `test-firewall-image`
 uses the built `gnosisvpn-server` image with nothing mounted or installed, which proves the
-image ships the hook and its tools (`bash`, `iproute2`, `iptables`). Building that image needs
+image ships the hook and its tools (`bash`, `iproute2`, `iptables`, busybox `nc`). Building that image needs
 access to GnosisVPN's registry: `gcloud auth configure-docker europe-west3-docker.pkg.dev`.
 
 ## Checking the blocklist and shaping

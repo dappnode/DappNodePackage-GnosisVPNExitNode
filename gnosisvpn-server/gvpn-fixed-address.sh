@@ -11,7 +11,7 @@
 #                  e.g. after a network reconnect
 set -euo pipefail
 
-# Must match GNOSISVPN_SERVER_IP in node's entrypoint.sh.
+# Must match GNOSISVPN_SERVER_IP in node's entrypoint.sh and FIXED_ADDRESS in wg-hooks.sh.
 ADDRESS=172.33.255.254
 INTERVAL="${GVPN_FIXED_ADDRESS_INTERVAL:-30}"
 

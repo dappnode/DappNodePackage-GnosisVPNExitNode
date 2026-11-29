@@ -30,6 +30,19 @@ CLIENT_IF=veth-client
 # The rules as `iptables -S` prints them. Neither names the uplink.
 CLIENT_ACCEPT_SPEC="-i ${WG_IF} ! -o ${WG_IF} -j ACCEPT"
 MASQUERADE_SPEC="-s ${CLIENT_CIDR} ! -o ${WG_IF} -j MASQUERADE"
+# WireGuard's port and the fixed address node sends to, read from the hook so
+# the test follows it, and the rule that keeps WireGuard's packets to node
+# coming from that address.
+WG_PORT="$(sed -n 's/^WG_PORT=//p' "${HOOK}")"
+FIXED_ADDRESS="$(sed -n 's/^FIXED_ADDRESS=//p' "${HOOK}")"
+WG_SOURCE_SPEC="-j SNAT --to-source ${FIXED_ADDRESS}:${WG_PORT}"
+# A namespace standing in for node, behind a veth that carries both the
+# address Docker assigns and the fixed one, as dncore_network's interface does.
+NODE_NS=node
+NODE_IF=veth-node
+DNCORE_IF=dncore0
+DOCKER_ADDRESS=172.33.0.4
+NODE_ADDRESS=172.33.0.2
 
 # Every destination the hook should drop, including the uplink subnet it
 # reads at runtime.
@@ -87,10 +100,12 @@ setup() {
 
 # Packet count of the rule in CHAIN whose `iptables -S -v` line contains SPEC,
 # with the `-c PACKETS BYTES` counters stripped. Counters are zeroed before
-# every probe, so the count belongs to that probe.
+# every probe, so the count belongs to that probe. NAMESPACE reads another
+# network namespace's rules.
 counter() {
-  local chain="$1" spec="$2" table="${3:-filter}"
-  iptables -t "${table}" -S "${chain}" -v | awk -v want="${spec}" -v prefix="-A ${chain} " '
+  local chain="$1" spec="$2" table="${3:-filter}" namespace="${4:-}" ipt=(iptables)
+  [ -z "${namespace}" ] || ipt=(ip netns exec "${namespace}" iptables)
+  "${ipt[@]}" -t "${table}" -S "${chain}" -v | awk -v want="${spec}" -v prefix="-A ${chain} " '
     {
       line = $0
       pkts = "missing"
@@ -266,6 +281,12 @@ if [ "${masquerade_count}" -eq 1 ]; then
 else
   fail "found ${masquerade_count} MASQUERADE rules for ${CLIENT_CIDR}, expected 1"
 fi
+wg_source_count="$(iptables -t nat -S POSTROUTING | grep -cF -- "${WG_SOURCE_SPEC}" || true)"
+if [ "${wg_source_count}" -eq 1 ]; then
+  pass "exactly one rule pins WireGuard's source to ${FIXED_ADDRESS}:${WG_PORT}"
+else
+  fail "found ${wg_source_count} rules '${WG_SOURCE_SPEC}', expected 1"
+fi
 
 # --- a VPN client cannot reach private destinations ---------------------------
 zero_counters
@@ -301,6 +322,10 @@ iptables -A FORWARD ${CLIENT_ACCEPT_SPEC}
 iptables -t nat -D POSTROUTING ${MASQUERADE_SPEC}
 expect_check_fails "missing the client MASQUERADE" "the health check fails without the MASQUERADE"
 iptables -t nat -A POSTROUTING ${MASQUERADE_SPEC}
+wg_source_rule="$(iptables -t nat -S POSTROUTING | grep -F -- "${WG_SOURCE_SPEC}" || true)"
+[ -z "${wg_source_rule}" ] || iptables -t nat ${wg_source_rule/#-A/-D}
+expect_check_fails "missing the WireGuard source-address SNAT" "the health check fails without the WireGuard source SNAT"
+[ -z "${wg_source_rule}" ] || iptables -t nat ${wg_source_rule}
 ip route del default dev "${UPLINK}"
 expect_check_fails "no IPv4 default route" "the health check fails with no default route"
 ip route replace default dev "${UPLINK}"
@@ -356,6 +381,76 @@ zero_counters
 probe_from_client "${OTHER_ADDRESS}"
 expect_matched INPUT "-i ${WG_IF} -j DROP" "client to the exit's other addresses is dropped"
 
+# --- WireGuard's packets reach node from the fixed address --------------------
+# What killed LT sessions after a stall: WireGuard retried a handshake from the
+# interface's Docker address, and hoprd closed the session's bridge, on which
+# only FIXED_ADDRESS:WG_PORT may send. nc bound to WG_PORT sends the way
+# WireGuard does once it has forgotten the address: the kernel picks the source.
+ip netns add "${NODE_NS}"
+ip link add "${DNCORE_IF}" type veth peer name "${NODE_IF}"
+ip link set "${NODE_IF}" netns "${NODE_NS}"
+ip addr add "${DOCKER_ADDRESS}/16" dev "${DNCORE_IF}"
+ip addr add "${FIXED_ADDRESS}/32" dev "${DNCORE_IF}"
+ip link set "${DNCORE_IF}" up
+ip -n "${NODE_NS}" addr add "${NODE_ADDRESS}/16" dev "${NODE_IF}"
+ip -n "${NODE_NS}" link set "${NODE_IF}" up
+# node counts what reaches it: from FIXED_ADDRESS:WG_PORT, or from anywhere else.
+ip netns exec "${NODE_NS}" iptables -A INPUT -p udp -s "${FIXED_ADDRESS}" --sport "${WG_PORT}" -j ACCEPT
+ip netns exec "${NODE_NS}" iptables -A INPUT -p udp -j DROP
+FROM_FIXED_SPEC="--sport ${WG_PORT} -j ACCEPT"
+FROM_ELSEWHERE_SPEC="-p udp -j DROP"
+
+# send_as_wireguard PORT: one datagram from WG_PORT to node's PORT.
+send_as_wireguard() {
+  echo probe | nc -u -p "${WG_PORT}" -w 1 "${NODE_ADDRESS}" "$1" >/dev/null 2>&1 || true
+}
+node_received() { counter INPUT "$1" filter "${NODE_NS}"; }
+
+zero_counters
+ip netns exec "${NODE_NS}" iptables -Z INPUT
+send_as_wireguard 40000
+from_fixed="$(node_received "${FROM_FIXED_SPEC}")"
+from_elsewhere="$(node_received "${FROM_ELSEWHERE_SPEC}")"
+if [ "${from_fixed}" -ge 1 ] && [ "${from_elsewhere}" -eq 0 ]; then
+  pass "WireGuard's packet to node leaves from ${FIXED_ADDRESS}:${WG_PORT}, not the Docker address"
+else
+  fail "node got ${from_fixed} packets from ${FIXED_ADDRESS}:${WG_PORT} and ${from_elsewhere} from elsewhere, expected 1 and 0"
+fi
+
+# node already has a flow open to FIXED_ADDRESS:WG_PORT from this port, as
+# hoprd's bridge does. The rewritten packet would collide with it, so the
+# kernel drops it; it must never arrive from another address.
+echo open | ip netns exec "${NODE_NS}" nc -u -p 40001 -w 1 "${FIXED_ADDRESS}" "${WG_PORT}" >/dev/null 2>&1 || true
+zero_counters
+ip netns exec "${NODE_NS}" iptables -Z INPUT
+send_as_wireguard 40001
+snat_matched="$(counter POSTROUTING "${WG_SOURCE_SPEC}" nat)"
+from_elsewhere="$(node_received "${FROM_ELSEWHERE_SPEC}")"
+if [ "${snat_matched}" = missing ] || [ "${snat_matched}" -lt 1 ]; then
+  fail "the WireGuard source SNAT never saw the packet that collides with node's flow (${snat_matched})"
+elif [ "${from_elsewhere}" -ne 0 ]; then
+  fail "node got ${from_elsewhere} packets from an address other than ${FIXED_ADDRESS}:${WG_PORT}"
+else
+  pass "a WireGuard packet that collides with node's open flow is dropped, not sent from the Docker address"
+fi
+
+# A VPN client's own traffic from port WG_PORT is forwarded, not WireGuard's,
+# so it must be masqueraded and never take the fixed address. The MASQUERADE
+# is lifted for one probe, so the source rule sees the packet whatever the
+# order of the two.
+iptables -t nat -D POSTROUTING ${MASQUERADE_SPEC}
+zero_counters
+echo probe | ip netns exec "${CLIENT_NS}" nc -u -p "${WG_PORT}" -w 1 "${PUBLIC_PROBE}" 9 >/dev/null 2>&1 || true
+snat_matched="$(counter POSTROUTING "${WG_SOURCE_SPEC}" nat)"
+iptables -t nat -A POSTROUTING ${MASQUERADE_SPEC}
+expect_matched FORWARD "${CLIENT_ACCEPT_SPEC}" "a client's UDP from port ${WG_PORT} is forwarded"
+if [ "${snat_matched}" = 0 ]; then
+  pass "a client's UDP from port ${WG_PORT} is not given the fixed address"
+else
+  fail "the WireGuard source SNAT matched ${snat_matched} forwarded client packets"
+fi
+expect_check_passes "the health check passes with node's network attached"
+
 # --- down removes everything the hook installed -------------------------------
 "${HOOK}" down "${CLIENT_CIDR}" "${SERVER_ADDRESS}"
 
@@ -379,6 +474,11 @@ if iptables -t nat -S POSTROUTING | grep -qF -- "-j MASQUERADE"; then
   fail "POSTROUTING still masquerades after down"
 else
   pass "POSTROUTING has no MASQUERADE rule after down"
+fi
+if iptables -t nat -S POSTROUTING | grep -qF -- "${WG_SOURCE_SPEC}"; then
+  fail "POSTROUTING still rewrites WireGuard's source after down"
+else
+  pass "POSTROUTING has no WireGuard source SNAT after down"
 fi
 
 # --- a hook that fails half way leaves the namespace closed -------------------
@@ -426,6 +526,22 @@ for step in "-j ACCEPT" "--ctstate" "--icmp-type"; do
     fail "after failing '${step}' a VPN client is no longer isolated"
   fi
 done
+"${HOOK}" down "${CLIENT_CIDR}" "${SERVER_ADDRESS}"
+
+# Without the WireGuard source SNAT sessions are fragile, not open or blocked,
+# so the hook installs everything else, says so, and the health check reports it.
+if out="$(FAIL_ON="--to-source" PATH="${mock_bin}:${PATH}" \
+  "${HOOK}" up "${CLIENT_CIDR}" "${SERVER_ADDRESS}" 2>&1)"; then
+  if grep -qF "cannot pin WireGuard's source" <<<"${out}"; then
+    pass "the hook still installs when the WireGuard source SNAT fails, and says so"
+  else
+    fail "the hook did not log the failed WireGuard source SNAT: ${out//$'\n'/; }"
+  fi
+else
+  fail "the hook failed because the WireGuard source SNAT could not be installed: ${out//$'\n'/; }"
+fi
+expect_rule_count FORWARD "-i ${WG_IF}" 3 "without the WireGuard source SNAT all FORWARD rules are still installed"
+expect_check_fails "missing the WireGuard source-address SNAT" "the health check reports the missing WireGuard source SNAT"
 "${HOOK}" down "${CLIENT_CIDR}" "${SERVER_ADDRESS}"
 
 # --- a hook that cannot read the attached subnets refuses to install --------
